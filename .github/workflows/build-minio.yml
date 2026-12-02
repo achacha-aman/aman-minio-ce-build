@@ -170,7 +170,7 @@ jobs:
             curl -fsS -o /dev/null -w 'health/live HTTP %{http_code}\n' http://127.0.0.1:19000/minio/health/live
             echo "--- inside-container checks ---"
             docker exec aman-minio-ce-verify /usr/bin/minio --version
-            docker exec aman-minio-ce-verify /usr/bin/curl --version | head -n 1
+            docker exec aman-minio-ce-verify /usr/bin/curl --version | sed -n '1p'
             docker exec aman-minio-ce-verify /usr/bin/curl -fsS -o /dev/null -w 'in-image curl health/live HTTP %{http_code}\n' http://127.0.0.1:9000/minio/health/live
             in_image_sha=$(docker exec aman-minio-ce-verify sha256sum /usr/bin/minio | awk '{print $1}')
             echo "in-image binary sha256: $in_image_sha"
