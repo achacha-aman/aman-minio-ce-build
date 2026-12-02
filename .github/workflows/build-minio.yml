@@ -1,0 +1,269 @@
+name: build-pinned-minio-ce
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-minio.yml"
+      - "Dockerfile"
+
+permissions:
+  contents: read
+
+env:
+  MINIO_SOURCE_REPO: "https://github.com/minio/minio.git"
+  MINIO_SOURCE_COMMIT: "07c3a429bfed433e49018cb0f78a52145d4bedeb"
+  MINIO_RELEASE_TAG: "RELEASE.2025-09-07T16-13-09Z"
+  GO_MOD_SHA256: "e362dbf17ddb50992fe199e0d777b3da147ec398e6db9e590fef2a573060acb1"
+  GO_SUM_SHA256: "e81f196b31076aa8928bcf74456d1a9c20113aca174089bc5c7d0642de3b316f"
+  GO_BUILDER_IMAGE: "golang:1.24.6-alpine@sha256:c8c5f95d64aa79b6547f3b626eb84b16a7ce18a139e3e9ca19a8c078b85ba80d"
+  RUNTIME_IMAGE: "registry.access.redhat.com/ubi9/ubi-micro:9.6@sha256:990002083442f6a93cd3249da32ecb7c3f6be778a1bec3a73a9c17fbc40edc15"
+  STATIC_CURL_URL: "https://github.com/moparisthebest/static-curl/releases/download/v8.11.0/curl-amd64"
+  STATIC_CURL_SHA256: "d18aa1f4e03b50b649491ca2c401cd8c5e89e72be91ff758952ad2ab5a83135d"
+  GO_BUILD_PARALLELISM: "4"
+  IMAGE_NAME: "aman-minio-ce"
+  IMAGE_TAG: "source-RELEASE.2025-09-07T16-13-09Z"
+  DOCKER_BUILDKIT: "1"
+
+jobs:
+  build-and-verify:
+    name: Build and verify pinned MinIO CE source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Record runner environment
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          {
+            echo "utc_start=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner=${RUNNER_NAME}"
+            echo "image_os=${ImageOS}"
+            echo "uname=$(uname -srmo)"
+            echo "nproc=$(nproc)"
+            echo "docker_server=$(docker version --format '{{.Server.Version}}')"
+            echo "buildx=$(docker buildx version 2>/dev/null || echo unavailable)"
+            echo "git=$(git --version)"
+            df -h /
+            free -h || true
+          } | tee artifacts/runner-environment.txt
+          echo "BUILD_STARTED_UTC=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Pull and verify pinned toolchain images
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$GO_BUILDER_IMAGE" | tee -a artifacts/runner-environment.txt
+          docker pull --quiet "$RUNTIME_IMAGE" | tee -a artifacts/runner-environment.txt
+          docker image inspect "$GO_BUILDER_IMAGE" --format 'builder={{.Id}} arch={{.Architecture}} os={{.Os}}' | tee -a artifacts/runner-environment.txt
+          docker image inspect "$RUNTIME_IMAGE" --format 'runtime={{.Id}} arch={{.Architecture}} os={{.Os}}' | tee -a artifacts/runner-environment.txt
+          docker image inspect "$GO_BUILDER_IMAGE" > artifacts/go-builder-image-inspect.json
+          docker image inspect "$RUNTIME_IMAGE" > artifacts/runtime-image-inspect.json
+          # The pinned builder must actually provide Go 1.24.6.
+          docker run --rm --entrypoint /usr/bin/go "$GO_BUILDER_IMAGE" version | tee artifacts/go-version.txt
+          grep -q 'go1.24.6' artifacts/go-version.txt
+
+      - name: Prepare and verify pinned upstream source
+        run: |
+          set -euo pipefail
+          context="${RUNNER_TEMP}/minio-build-context"
+          mkdir -p "$context"
+          cp Dockerfile "$context/Dockerfile"
+          echo "BUILD_CONTEXT=$context" >> "$GITHUB_ENV"
+          git clone --no-checkout "$MINIO_SOURCE_REPO" "$context/source" 2>&1 | tee artifacts/source-clone.log
+          git -C "$context/source" checkout --detach "$MINIO_SOURCE_COMMIT"
+          # Verify the exact pinned source, its release tag, and clean status.
+          test "$(git -C "$context/source" rev-parse HEAD)" = "$MINIO_SOURCE_COMMIT"
+          git -C "$context/source" tag --points-at HEAD | grep -qx "$MINIO_RELEASE_TAG"
+          test -z "$(git -C "$context/source" status --porcelain)"
+          # Preserve upstream go.mod and go.sum integrity: both must match the
+          # pinned SHA-256 values recorded in the AMAN preparation report.
+          echo "$GO_MOD_SHA256  $context/source/go.mod" | sha256sum -c -
+          echo "$GO_SUM_SHA256  $context/source/go.sum" | sha256sum -c -
+          du -sh "$context/source" | tee -a artifacts/source-clone.log
+
+      - name: Build MinIO image from pinned source
+        run: |
+          set -euo pipefail
+          docker build \
+            -f "$BUILD_CONTEXT/Dockerfile" \
+            --platform linux/amd64 \
+            --progress plain \
+            --build-arg "GO_BUILDER_IMAGE=$GO_BUILDER_IMAGE" \
+            --build-arg "RUNTIME_IMAGE=$RUNTIME_IMAGE" \
+            --build-arg "MINIO_SOURCE_COMMIT=$MINIO_SOURCE_COMMIT" \
+            --build-arg "MINIO_RELEASE_TAG=$MINIO_RELEASE_TAG" \
+            --build-arg "STATIC_CURL_URL=$STATIC_CURL_URL" \
+            --build-arg "STATIC_CURL_SHA256=$STATIC_CURL_SHA256" \
+            --build-arg "GO_BUILD_PARALLELISM=$GO_BUILD_PARALLELISM" \
+            -t "$IMAGE_NAME:$IMAGE_TAG" \
+            "$BUILD_CONTEXT" 2>&1 | tee artifacts/docker-build.log
+
+      - name: Verify built image and binary
+        run: |
+          set -euo pipefail
+          image="$IMAGE_NAME:$IMAGE_TAG"
+
+          docker image inspect "$image" > artifacts/image-inspect.json
+          arch=$(docker image inspect "$image" --format '{{.Architecture}}')
+          os=$(docker image inspect "$image" --format '{{.Os}}')
+          entrypoint=$(docker image inspect "$image" --format '{{json .Config.Entrypoint}}')
+          cmd=$(docker image inspect "$image" --format '{{json .Config.Cmd}}')
+          ports=$(docker image inspect "$image" --format '{{json .Config.ExposedPorts}}')
+          image_id=$(docker image inspect "$image" --format '{{.Id}}')
+
+          test "$arch" = "amd64"
+          test "$os" = "linux"
+          test "$entrypoint" = '["/usr/bin/docker-entrypoint.sh"]'
+          test "$cmd" = '["minio"]'
+          echo "$ports" | grep -q '"9000/tcp"'
+          echo "$ports" | grep -q '"9001/tcp"'
+          echo "IMAGE_ID=$image_id" >> "$GITHUB_ENV"
+          echo "verified image architecture=$arch os=$os entrypoint=$entrypoint cmd=$cmd ports=$ports image_id=$image_id" | tee artifacts/image-verification.txt
+
+          # Extract the compiled binary from the image and checksum it.
+          cid=$(docker create "$image")
+          docker cp "$cid":/usr/bin/minio artifacts/minio
+          docker rm "$cid" > /dev/null
+          binary_sha256=$(sha256sum artifacts/minio | awk '{print $1}')
+          echo "BINARY_SHA256=$binary_sha256" >> "$GITHUB_ENV"
+          ls -l artifacts/minio | tee -a artifacts/image-verification.txt
+          file artifacts/minio | tee -a artifacts/image-verification.txt || true
+
+          # The binary must report the pinned release and commit. The runner is
+          # linux/amd64, so the extracted binary runs directly here.
+          ./artifacts/minio --version 2>&1 | tee artifacts/minio-version.txt
+          grep -q "$MINIO_RELEASE_TAG" artifacts/minio-version.txt
+          grep -q "$MINIO_SOURCE_COMMIT" artifacts/minio-version.txt
+          # Also through the image's own entrypoint contract.
+          docker run --rm --entrypoint /usr/bin/minio "$image" --version 2>&1 | tee -a artifacts/minio-version.txt
+
+      - name: Verify runtime behaviour (disposable container)
+        run: |
+          set -euo pipefail
+          image="$IMAGE_NAME:$IMAGE_TAG"
+          docker run -d --name aman-minio-ce-verify \
+            -p 127.0.0.1:19000:9000 -p 127.0.0.1:19001:9001 \
+            -e MINIO_ROOT_USER=buildverify \
+            -e MINIO_ROOT_PASSWORD=buildverify-disposable-only \
+            "$image" server /data --console-address ":9001" > artifacts/verify-container.id
+          healthy=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:19000/minio/health/live > /dev/null 2>&1; then
+              echo "health/live OK after ${i} attempt(s)"
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$healthy" -ne 1 ]; then
+            docker logs aman-minio-ce-verify || true
+            docker rm -f aman-minio-ce-verify > /dev/null || true
+            echo "FAIL: MinIO did not become healthy within 60 seconds"
+            exit 1
+          fi
+          {
+            curl -fsS -o /dev/null -w 'health/live HTTP %{http_code}\n' http://127.0.0.1:19000/minio/health/live
+            echo "--- inside-container checks ---"
+            docker exec aman-minio-ce-verify /usr/bin/minio --version
+            docker exec aman-minio-ce-verify /usr/bin/curl --version | head -n 1
+            docker exec aman-minio-ce-verify /usr/bin/curl -fsS -o /dev/null -w 'in-image curl health/live HTTP %{http_code}\n' http://127.0.0.1:9000/minio/health/live
+            in_image_sha=$(docker exec aman-minio-ce-verify sha256sum /usr/bin/minio | awk '{print $1}')
+            echo "in-image binary sha256: $in_image_sha"
+            test "$in_image_sha" = "$BINARY_SHA256"
+          } | tee artifacts/runtime-verification.txt
+          docker logs aman-minio-ce-verify > artifacts/verify-container.log 2>&1 || true
+          docker rm -f aman-minio-ce-verify > /dev/null
+          echo "disposable verification container removed; no service deployed"
+
+      - name: Export image and record build metadata
+        run: |
+          set -euo pipefail
+          build_finished_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          docker save "$IMAGE_NAME:$IMAGE_TAG" | gzip > artifacts/aman-minio-ce-image.tar.gz
+          image_tar_sha256=$(sha256sum artifacts/aman-minio-ce-image.tar.gz | awk '{print $1}')
+          binary_size=$(stat -c %s artifacts/minio)
+          go_version_raw=$(cat artifacts/go-version.txt)
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "$BINARY_SHA256  minio"
+            echo "$image_tar_sha256  aman-minio-ce-image.tar.gz"
+          } > artifacts/checksums.txt
+          (cd artifacts && sha256sum -c checksums.txt)
+
+          cat > artifacts/build-metadata.json <<EOF
+          {
+            "build_repositories": {
+              "build_recipe_repository": "https://github.com/achacha-aman/aman-minio-ce-build",
+              "source_repository": "$MINIO_SOURCE_REPO"
+            },
+            "source_commit": "$MINIO_SOURCE_COMMIT",
+            "release_tag": "$MINIO_RELEASE_TAG",
+            "go_mod_sha256": "$GO_MOD_SHA256",
+            "go_sum_sha256": "$GO_SUM_SHA256",
+            "go_builder_image": "$GO_BUILDER_IMAGE",
+            "runtime_image": "$RUNTIME_IMAGE",
+            "static_curl_url": "$STATIC_CURL_URL",
+            "static_curl_sha256": "$STATIC_CURL_SHA256",
+            "go_version_raw": "$go_version_raw",
+            "go_toolchain": "1.24.6",
+            "platform": "linux/amd64",
+            "cgo_enabled": "0",
+            "go_module_mode": "GOFLAGS=-mod=readonly",
+            "minio_release_env": "MINIO_RELEASE=RELEASE",
+            "upstream_build_path": "make build -> go build -tags kqueue -trimpath --ldflags \$(go run buildscripts/gen-ldflags.go)",
+            "go_build_parallelism": "$GO_BUILD_PARALLELISM",
+            "binary_sha256": "$BINARY_SHA256",
+            "binary_size_bytes": "$binary_size",
+            "image_name": "$IMAGE_NAME",
+            "image_tag": "$IMAGE_TAG",
+            "image_id_config_digest": "$IMAGE_ID",
+            "image_tar_gz_sha256": "$image_tar_sha256",
+            "build_started_utc": "$BUILD_STARTED_UTC",
+            "build_finished_utc": "$build_finished_utc",
+            "runner": "GitHub-hosted ubuntu-24.04 (${ImageOS})",
+            "workflow_run_url": "$run_url",
+            "reference_operational_binary_sha256": "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f",
+            "binary_matches_reference": "$([ "$BINARY_SHA256" = "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f" ] && echo true || echo false)"
+          }
+          EOF
+          cat artifacts/build-metadata.json
+
+      - name: Write job summary
+        run: |
+          set -euo pipefail
+          {
+            echo "## MinIO CE source build — pinned specification"
+            echo ""
+            echo "| Input | Value |"
+            echo "|---|---|"
+            echo "| Source commit | \`$MINIO_SOURCE_COMMIT\` |"
+            echo "| Release tag | \`$MINIO_RELEASE_TAG\` |"
+            echo "| Go toolchain | 1.24.6 (pinned builder image digest) |"
+            echo "| Platform | linux/amd64, \`CGO_ENABLED=0\`, \`GOFLAGS=-mod=readonly\`, \`MINIO_RELEASE=RELEASE\` |"
+            echo "| Go builder | \`$GO_BUILDER_IMAGE\` |"
+            echo "| Runtime base | \`$RUNTIME_IMAGE\` |"
+            echo "| Static curl | v8.11.0 (SHA-256 pinned) |"
+            echo ""
+            echo "## Verification results"
+            echo ""
+            echo "- Source commit verified at build time inside the pinned builder container."
+            echo "- \`go mod download\` + \`go mod verify\` passed against the release's committed \`go.sum\`."
+            echo "- Binary reports the pinned release and commit (see \`minio-version.txt\`)."
+            echo "- Image: linux/amd64, entrypoint \`/usr/bin/docker-entrypoint.sh\`, ports 9000/9001, health/live 200."
+            echo "- **Binary SHA-256:** \`$BINARY_SHA256\`"
+            echo "- **Image tar.gz SHA-256:** recorded in \`checksums.txt\`."
+            echo ""
+            echo "See the uploaded artifacts for the binary, image tarball, checksums, metadata, and full build log."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: minio-ce-build-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 90
+          if-no-files-found: error
