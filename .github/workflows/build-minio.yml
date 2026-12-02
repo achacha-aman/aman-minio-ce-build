@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout build repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Record runner environment
         run: |
@@ -63,7 +63,8 @@ jobs:
           docker image inspect "$GO_BUILDER_IMAGE" > artifacts/go-builder-image-inspect.json
           docker image inspect "$RUNTIME_IMAGE" > artifacts/runtime-image-inspect.json
           # The pinned builder must actually provide Go 1.24.6.
-          docker run --rm --entrypoint /usr/bin/go "$GO_BUILDER_IMAGE" version | tee artifacts/go-version.txt
+          # (The golang image keeps the toolchain under GOROOT=/usr/local/go.)
+          docker run --rm --entrypoint /usr/local/go/bin/go "$GO_BUILDER_IMAGE" version | tee artifacts/go-version.txt
           grep -q 'go1.24.6' artifacts/go-version.txt
 
       - name: Prepare and verify pinned upstream source
